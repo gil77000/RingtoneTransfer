@@ -515,7 +515,7 @@ class MainActivity : Activity() {
 
         return decomposed
             .replace(Regex("\\p{M}+"), "")
-            .toLowerCase(Locale.ROOT)
+            .lowercase(Locale.ROOT)
             .filter { it.isLetterOrDigit() }
     }
 
