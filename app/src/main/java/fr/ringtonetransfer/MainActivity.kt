@@ -1,4 +1,3 @@
-
 package fr.ringtonetransfer
 
 import android.Manifest
@@ -18,6 +17,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.Normalizer
+import java.util.Locale
 
 class MainActivity : Activity() {
 
@@ -162,12 +163,18 @@ class MainActivity : Activity() {
                     if (result.problems.isEmpty()) {
                         "\nAucun contact en anomalie."
                     } else {
-                        "\n\nContacts à examiner :\n" +
+                        "\n\nDétail des anomalies :\n" +
                             result.problems.joinToString("\n")
                     }
 
                 status.text =
-                    "Import terminé.\nRestaurations : ${result.restored}\nNon trouvées ou ambiguës : ${result.problems.size}" +
+                    "Import terminé.\n" +
+                        "Restaurations : ${result.restored}\n" +
+                        "Contacts absents : ${result.missingContacts}\n" +
+                        "Contacts ambigus : ${result.ambiguousContacts}\n" +
+                        "Fichiers audio absents : ${result.missingAudio}\n" +
+                        "Fichiers audio ambigus : ${result.ambiguousAudio}\n" +
+                        "Échecs d'affectation : ${result.failedAssignments}" +
                         details
             }
 
@@ -262,8 +269,24 @@ class MainActivity : Activity() {
         return name
     }
 
+    private data class ContactRecord(
+        val id: Long,
+        val name: String,
+        val numbers: Set<String>
+    )
+
+    private data class AudioLookup(
+        val uri: Uri?,
+        val ambiguous: Boolean
+    )
+
     private data class RestoreResult(
         val restored: Int,
+        val missingContacts: Int,
+        val ambiguousContacts: Int,
+        val missingAudio: Int,
+        val ambiguousAudio: Int,
+        val failedAssignments: Int,
         val problems: List<String>
     )
 
@@ -273,51 +296,128 @@ class MainActivity : Activity() {
         }
 
         val entries = root.getJSONArray("entries")
+        val contacts = loadContacts()
+
+        val assignedContactIds = mutableSetOf<Long>()
+
         var restored = 0
+        var missingContacts = 0
+        var ambiguousContacts = 0
+        var missingAudio = 0
+        var ambiguousAudio = 0
+        var failedAssignments = 0
+
         val problems = mutableListOf<String>()
 
         for (i in 0 until entries.length()) {
             val entry = entries.getJSONObject(i)
             val name = entry.optString("name", "(nom inconnu)")
             val filename = entry.getString("audio")
-            val audioUri = findAudio(filename)
+
+            val audioResult = findAudio(filename)
+            val audioUri = audioResult.uri
 
             if (audioUri == null) {
-                problems.add("$name — fichier audio absent ou introuvable : $filename")
+                if (audioResult.ambiguous) {
+                    ambiguousAudio++
+                    problems.add(
+                        "$name — plusieurs fichiers portent le nom : $filename"
+                    )
+                } else {
+                    missingAudio++
+                    problems.add(
+                        "$name — fichier audio introuvable : $filename"
+                    )
+                }
                 continue
             }
 
+            val sourceNumbers = mutableSetOf<String>()
             val numbers = entry.getJSONArray("numbers")
-            val ids = mutableSetOf<Long>()
 
             for (j in 0 until numbers.length()) {
-                val number = numbers.getString(j)
-
-                val cur = contentResolver.query(
-                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                    arrayOf(
-                        ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
-                        ContactsContract.CommonDataKinds.Phone.NUMBER
-                    ),
-                    null, null, null
-                )
-
-                cur?.use {
-                    while (it.moveToNext()) {
-                        if (normalize(it.getString(1) ?: "") == number) {
-                            ids.add(it.getLong(0))
-                        }
-                    }
+                val normalized = normalize(numbers.getString(j))
+                if (normalized.isNotEmpty()) {
+                    sourceNumbers.add(normalized)
                 }
             }
 
-            if (ids.size == 0) {
-                problems.add("$name — aucun contact correspondant au numéro")
+            if (sourceNumbers.isEmpty()) {
+                missingContacts++
+                problems.add("$name — aucun numéro exploitable dans le relevé")
                 continue
             }
 
-            if (ids.size > 1) {
-                problems.add("$name — plusieurs contacts correspondent au numéro")
+            // On compare l'ensemble complet des numéros de chaque fiche.
+            // Un numéro partagé avec une autre fiche ne suffit plus à créer
+            // une fausse ambiguïté.
+            val exactMatches = contacts.filter {
+                it.numbers == sourceNumbers
+            }
+
+            val selected = when (exactMatches.size) {
+
+                0 -> {
+                    val partialMatches = contacts.filter {
+                        it.numbers.intersect(sourceNumbers).isNotEmpty()
+                    }
+
+                    if (partialMatches.isEmpty()) {
+                        missingContacts++
+                        problems.add(
+                            "$name — aucun contact correspondant aux numéros"
+                        )
+                    } else {
+                        ambiguousContacts++
+                        problems.add(
+                            "$name — des fiches partagent certains numéros, " +
+                                "mais aucune ne possède exactement le même ensemble"
+                        )
+                    }
+
+                    null
+                }
+
+                1 -> exactMatches.first()
+
+                else -> {
+                    // Si plusieurs fiches ont exactement les mêmes numéros,
+                    // le nom normalisé permet de les départager.
+                    val normalizedSourceName = normalizeContactName(name)
+
+                    val nameMatches = exactMatches.filter {
+                        normalizeContactName(it.name) == normalizedSourceName
+                    }
+
+                    if (nameMatches.size == 1) {
+                        nameMatches.first()
+                    } else {
+                        ambiguousContacts++
+
+                        if (nameMatches.isEmpty()) {
+                            problems.add(
+                                "$name — plusieurs fiches ont les mêmes numéros, " +
+                                    "mais aucune ne correspond exactement au nom"
+                            )
+                        } else {
+                            problems.add(
+                                "$name — plusieurs fiches ont les mêmes numéros " +
+                                    "et le même nom normalisé"
+                            )
+                        }
+
+                        null
+                    }
+                }
+            } ?: continue
+
+            // Une même fiche Huawei ne doit pas recevoir deux affectations
+            // provenant de deux entrées différentes du fichier Samsung.
+            if (selected.id in assignedContactIds) {
+                ambiguousContacts++
+                problems.add(
+                    "$name — cette fiche a déjà été utilisée pour une autre entrée"
+                )
                 continue
             }
 
@@ -330,7 +430,7 @@ class MainActivity : Activity() {
 
             val contactUri = ContentUris.withAppendedId(
                 ContactsContract.Contacts.CONTENT_URI,
-                ids.first()
+                selected.id
             )
 
             val changed = contentResolver.update(
@@ -339,15 +439,87 @@ class MainActivity : Activity() {
 
             if (changed > 0) {
                 restored++
+                assignedContactIds.add(selected.id)
             } else {
+                failedAssignments++
                 problems.add("$name — échec de l'affectation de la sonnerie")
             }
         }
 
-        return RestoreResult(restored, problems)
+        return RestoreResult(
+            restored,
+            missingContacts,
+            ambiguousContacts,
+            missingAudio,
+            ambiguousAudio,
+            failedAssignments,
+            problems
+        )
     }
 
-    private fun findAudio(filename: String): Uri? {
+    private fun loadContacts(): List<ContactRecord> {
+        val names = linkedMapOf<Long, String>()
+        val numbersById = linkedMapOf<Long, MutableSet<String>>()
+
+        // Première lecture : toutes les fiches et leurs identifiants.
+        contentResolver.query(
+            ContactsContract.Contacts.CONTENT_URI,
+            arrayOf(
+                ContactsContract.Contacts._ID,
+                ContactsContract.Contacts.DISPLAY_NAME
+            ),
+            null, null, null
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                names[id] = cursor.getString(1) ?: ""
+                numbersById[id] = mutableSetOf()
+            }
+        }
+
+        // Deuxième lecture : tous les numéros, regroupés par fiche.
+        contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            arrayOf(
+                ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+                ContactsContract.CommonDataKinds.Phone.NUMBER
+            ),
+            null, null, null
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                val number = normalize(cursor.getString(1) ?: "")
+
+                if (number.isNotEmpty()) {
+                    numbersById[id]?.add(number)
+                }
+            }
+        }
+
+        return names.mapNotNull { (id, name) ->
+            val numbers = numbersById[id] ?: emptySet<String>()
+
+            if (numbers.isEmpty()) {
+                null
+            } else {
+                ContactRecord(id, name, numbers)
+            }
+        }
+    }
+
+    private fun normalizeContactName(raw: String): String {
+        val decomposed = Normalizer.normalize(
+            raw,
+            Normalizer.Form.NFD
+        )
+
+        return decomposed
+            .replace(Regex("\\p{M}+"), "")
+            .toLowerCase(Locale.ROOT)
+            .filter { it.isLetterOrDigit() }
+    }
+
+    private fun findAudio(filename: String): AudioLookup {
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.DISPLAY_NAME
@@ -361,18 +533,29 @@ class MainActivity : Activity() {
             selection,
             arrayOf(filename),
             null
-        )?.use {
-            if (it.count != 1) return null
+        )?.use { cursor ->
 
-            if (it.moveToFirst()) {
-                return ContentUris.withAppendedId(
+            val count = cursor.count
+
+            if (count == 0) {
+                return AudioLookup(null, false)
+            }
+
+            if (count > 1) {
+                return AudioLookup(null, true)
+            }
+
+            if (cursor.moveToFirst()) {
+                val uri = ContentUris.withAppendedId(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                    it.getLong(0)
+                    cursor.getLong(0)
                 )
+
+                return AudioLookup(uri, false)
             }
         }
 
-        return null
+        return AudioLookup(null, false)
     }
 
     private fun normalize(raw: String): String {
